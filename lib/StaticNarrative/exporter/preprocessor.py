@@ -39,10 +39,88 @@ class NarrativePreprocessor(Preprocessor):
             self.config.narrative_session,
         )
 
+    def _prefetch_reports(self: "NarrativePreprocessor", nb: NotebookNode) -> None:
+        """Batch-fetch all report objects referenced by app cells.
+
+        Narratives with many completed app cells would otherwise trigger one
+        sequential Workspace.get_objects2 call per cell inside build_report_view_data,
+        making export O(N) in round-trips. This collects every unique report_ref not
+        already in indexed_data and fetches them all in one call, reducing N WS
+        round-trips to 1 (or a small number of chunked calls).
+        """
+        indexed_data = self.config.narrative_session.indexed_data
+        seen: set[str] = set()
+
+        for cell in nb.cells:
+            kb_meta = cell.metadata.get("kbase", {})
+            if kb_meta.get("type") != "app" or "appCell" not in kb_meta:
+                continue
+            exec_state = kb_meta["appCell"].get("exec", {})
+            job_state = exec_state.get("jobState", {})
+            # mirrors the result-extraction logic in app_processor.py
+            if "result" in job_state:
+                result = job_state["result"]
+            elif "job_output" in job_state:
+                result = job_state["job_output"].get("result")
+            else:
+                continue
+            if isinstance(result, list):
+                result = result[0] if result else None
+            if not isinstance(result, dict):
+                continue
+            report_ref = result.get("report_ref")
+            if report_ref and report_ref not in indexed_data and report_ref not in seen:
+                seen.add(report_ref)
+
+        if not seen:
+            return
+
+        refs = list(seen)
+        chunk_size = 50
+        for i in range(0, len(refs), chunk_size):
+            chunk = refs[i : i + chunk_size]
+            try:
+                result = self.ws_client.get_objects2({"objects": [{"ref": r} for r in chunk]})
+                for j, obj_data in enumerate(result["data"]):
+                    indexed_data[chunk[j]] = {"data": obj_data["data"]}
+            except Exception:
+                pass  # fall back to per-cell fetching for this chunk
+
+        # Phase 2: batch-fetch object info for objects created by those reports.
+        # get_created_objects_from_report calls get_object_info3 per-report for created
+        # objects not already in indexed_data, adding another O(N) round-trip layer.
+        # Collect all such refs now and fetch them in one call.
+        created_refs: list[str] = []
+        for ref in seen:
+            if ref not in indexed_data or "data" not in indexed_data[ref]:
+                continue
+            for obj in indexed_data[ref]["data"].get("objects_created") or []:
+                obj_ref = obj.get("ref")
+                if obj_ref and obj_ref not in indexed_data:
+                    created_refs.append(obj_ref)
+
+        for i in range(0, len(created_refs), chunk_size):
+            chunk = created_refs[i : i + chunk_size]
+            try:
+                info_result = self.ws_client.get_object_info3(
+                    {"objects": [{"ref": r} for r in chunk], "ignoreErrors": 1}
+                )
+                if info_result and "infos" in info_result:
+                    for j, obj_info in enumerate(info_result["infos"]):
+                        # Store under the original ref so get_created_objects_from_report
+                        # finds it via o["ref"] without an extra WS call.
+                        if obj_info:
+                            indexed_data[chunk[j]] = {"object_info": obj_info}
+                        else:
+                            indexed_data[chunk[j]] = None
+            except Exception:
+                pass
+
     def preprocess(
         self: "NarrativePreprocessor", nb: NotebookNode, resources: dict[str, Any]
     ) -> tuple[Any, dict[str, Any]]:
         """Preprocessing to apply before starting the real processing."""
+        self._prefetch_reports(nb)
         (nb, resources) = super().preprocess(nb, resources)
 
         app_meta = self._get_app_metadata(nb, self.config.narrative_session.nms_url)

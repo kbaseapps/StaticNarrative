@@ -1,6 +1,10 @@
 # StaticNarrative release notes
 =========================================
 
+0.0.17
+------
+* Added a prefetch to hopefully address timeouts reported by a user
+  
 0.0.16
 ------
 * Added DataCite view tracker to static narrative template.
